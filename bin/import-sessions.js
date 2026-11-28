@@ -174,8 +174,19 @@ async function collectSessions(targets) {
   return { sessions: [...byId.values()], files }
 }
 
-const fingerprint = (session, answer) =>
-  createHash('sha256').update(`${session}\n${answer}`, 'utf8').digest('hex').slice(0, 16)
+// 指纹不含 session。
+//
+// 事故复盘（2026-11-23）：
+// Pi 的压缩机制会生成新会话文件，新文件里带着完整逐字历史（实测
+// 子文件首条消息与父文件同时间戳、同内容，两份文件内容重合 99.3%）。
+// 早先指纹里含 session，重放历史时每个新会话都被当成全新记录：
+// 一条链 28 个会话累计 80,290 轮回答，去重后只有 6,498 轮，
+// 重复占 91.9%。
+//
+// 指纹按「问 + 答」去重：问的是同一句话、答的是同一句话，
+// 它就是同一条记忆，出处属于哪个会话与内容无关。
+const fingerprint = (ask, answer) =>
+  createHash('sha256').update(`${(ask || '').trim()}\n${(answer || '').trim()}`, 'utf8').digest('hex').slice(0, 16)
 
 async function loadState(path, endpoint) {
   try {
@@ -212,7 +223,8 @@ function makeClient(endpoint, token, role) {
         jsonrpc: '2.0',
         id: Date.now(),
         method: 'tools/call',
-        params: { name: 'term', arguments: args },
+        // 服务端 v0.2.19 起工具名就是 mem（不留兼容别名），见 index.js 的 MEM_TOOL。
+        params: { name: 'mem', arguments: args },
       }),
       signal: AbortSignal.timeout(timeoutMs),
     })
@@ -437,7 +449,7 @@ async function main() {
         continue
       }
 
-      const fp = fingerprint(t.session, t.answer)
+      const fp = fingerprint(t.ask, t.answer)
       if (written.has(fp)) {
         result.present++
         continue

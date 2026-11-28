@@ -381,7 +381,8 @@ function makeClient(endpoint, token) {
         jsonrpc: '2.0',
         id: Date.now(),
         method: 'tools/call',
-        params: { name: 'term', arguments: args },
+        // 服务端 v0.2.19 起工具名就是 mem（不留兼容别名），见 index.js 的 MEM_TOOL。
+        params: { name: 'mem', arguments: args },
       }),
       signal: AbortSignal.timeout(timeoutMs),
     })

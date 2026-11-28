@@ -48,6 +48,45 @@
     "  }"
   ],
   "personas": {},
+  "markCut": false,
+  "_comment_markCut": [
+    "压缩时按 mem 标记截断，不调模型写摘要（默认关）。",
+    "",
+    "压缩后上下文 = [开场注入] + [marks 原样] + [最近 1 轮原文] + [当前输入]",
+    "水位线 = 最后一条 mark；水位线之后的闲聊与探索直接丢。",
+    "",
+    "准入条件只有一条：会丢的内容必须已经在 mem 里。",
+    "介入前先重放一次同步，写不全就退回 Pi 原生 LLM 摘要。",
+    "",
+    "临时开一次用环境变量 ZERO_MEMCP_MARK_CUT=1（优先于本文件）。"
+  ],
+  "desk": {
+    "enabled": true,
+    "marks": true,
+    "water": true,
+    "check": true
+  },
+  "_comment_desk": [
+    "小桌子：每轮把一小块「桌面」拼进 system（不进 messages，免疫压缩）。",
+    "桌面只出现在请求的 system 前缀里：不写会话文件、不进 messages、不进压缩摘要。",
+    "",
+    "  小桌子是本扩展的组件，默认就是开——插件开着它就开着，不按机器特例。",
+    "  只有显式写 false 才关；环境变量 ZERO_MEMCP_DESK / ZERO_MEMCP_DESK_MARKS /",
+    "  ZERO_MEMCP_WATER / ZERO_MEMCP_DESK_CHECK 用 1/0 覆盖（优先级最高）。",
+    "",
+    "一张桌子，三类条子——分来源、分开关、互不覆盖：",
+    "  我放的（marks）  = mem mark / unmark / marks，本会话短期记忆；桌面不另存一份。",
+    "  别人放的（water）= 主题订阅的水位差：谁 · 平台账号 · +N 条 · preview，催去读记忆体。",
+    "  自检（check）    = 轮次结束机械求值（回没回 / 落没落盘 / 计划走完没），条件成立才出现。",
+    "  另有坐标行（通道 / 会话 / 小时级时间），整块硬预算 2KB / 60 行。",
+    "",
+    "订阅的层级：人 = 父 tree（people/<slug>），账号 = 子 tree（people/<slug>/<平台>-<账号id>），",
+    "订阅父 tree 就覆盖这个人所有平台账号，桌面按人一行呈现。",
+    "账号→人 的登记不另造表：写在人档里（people/<slug>.md、entities/<slug>.md）。",
+    "水位注册表存 ~/.zero-memcp/water.json（订阅动作就是 mem remind <tree>）。",
+    "",
+    "mem mark/unmark/marks 管【我放的】；mem desk ack / desk water 管【别人放的】。"
+  ],
   "wake": {
     "mode": "off",
     "cooldownMs": 60000,

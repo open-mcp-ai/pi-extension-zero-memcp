@@ -1,13 +1,20 @@
 // 扩展的冒烟测试：不启动真实 Pi，用最小 fake 验证「注册了就一定能跑」。
 //
-// 存在的理由很具体：`mem:record` 和 `mem:identity` 里的裸 `ctx` 是
-// ReferenceError，`node --check` 抓不到（语法合法），真实使用中也不报
+// 存在的理由很具体：命令 handler 里的裸 `ctx` 是 ReferenceError，
+// `node --check` 抓不到（语法合法），真实使用中也不报
 // （交互模式下 sessionId 早已赋值，那个分支进不去）。只有把命令真的
 // 调一次才能发现——那正是这些测试要做的事。
+//
+// 2026-11-21 命令面重构后，这里同时验证：
+//   · load / unload 是记忆库唯一的开关；
+//   · session_before_compact 的落盘安全线真的会拒绝介入；
+//   · mem mark / unmark / marks 只在本地写文件，且守 8KB 上限。
 
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
@@ -50,26 +57,77 @@ function makePiStub() {
 }
 
 /** 造一个最小的命令上下文（ExtensionCommandContext 的子集）。 */
-function makeCmdCtx() {
+function makeCmdCtx({ sessionId = '' } = {}) {
+  const notifications = []
   return {
-    // 故意不给 sessionManager：模拟「取不到会话 id」的最坏情况，
+    notifications,
+    sessionManager: sessionId ? { sessionId } : undefined,
+    // 默认不给 sessionManager：模拟「取不到会话 id」的最坏情况，
     // 这正是裸 ctx 那个 bug 的触发条件。
-    ui: { notify(msg) {} },
+    ui: {
+      notify(msg, level) {
+        notifications.push({ msg, level })
+      },
+    },
   }
 }
 
-async function loadExtension() {
-  const { default: zeroMemcp } = await import('../index.js')
+async function loadExtension(tag = '') {
+  // 带 query 的 import 让每个用例拿到独立的模块实例：
+  // MARKS_FILE / SESS_DIR / WM_DIR 都是 import 时读环境变量算出来的。
+  const { default: zeroMemcp } = await import(`../index.js${tag ? `?${tag}` : ''}`)
   const stub = makePiStub()
   await zeroMemcp(stub.api)
   return stub
 }
 
+/**
+ * 用临时目录装载一个隔离的扩展实例。
+ *
+ * 配置、会话设置、水位、mark 文件全部落在 temp 里——测试不碰
+ * 真实的 ~/.zero-memcp，也不会串到别的用例。
+ */
+async function loadIsolated(cfgObj, tag) {
+  const dir = mkdtempSync(join(tmpdir(), `zm-${tag}-`))
+  const cfgPath = join(dir, 'config.json')
+  writeFileSync(cfgPath, JSON.stringify(cfgObj))
+  const env = {
+    ZERO_MEMCP_CONFIG: cfgPath,
+    ZERO_MEMCP_SESS_DIR: join(dir, 'sessions'),
+    ZERO_MEMCP_WM_DIR: join(dir, 'wm'),
+    ZERO_MEMCP_MARKS_FILE: join(dir, 'marks.json'),
+    ZERO_MEMCP_WATER_FILE: join(dir, 'water.json'),
+    ZERO_MEM_DEBUG: '0',
+    ZERO_MEM_DEBUG_PATH: join(dir, 'dbg.log'),
+  }
+  const prev = {}
+  for (const [k, v] of Object.entries(env)) {
+    prev[k] = process.env[k]
+    process.env[k] = v
+  }
+  const stub = await loadExtension(tag)
+  return {
+    stub,
+    dir,
+    restore() {
+      for (const k of Object.keys(env)) {
+        if (prev[k] === undefined) delete process.env[k]
+        else process.env[k] = prev[k]
+      }
+    },
+  }
+}
+
 test('扩展能加载，并注册全部命令与工具', async () => {
   const stub = await loadExtension()
   assert.ok(stub.tools.has('mem'), '应注册 mem 工具')
-  for (const name of ['mem:sync', 'mem:record', 'mem:identity', 'mem:mode']) {
+  // 最终命令面只有三个记忆命令 + wake（wake 属于通道运维，原样保留）。
+  for (const name of ['mem', 'mem:load', 'mem:unload', 'mem:sync', 'mem:wake']) {
     assert.ok(stub.commands.has(name), `应注册命令 ${name}`)
+  }
+  // 旧命令必须删干净，不能留一半。
+  for (const name of ['mem:record', 'mem:mode', 'mem:role', 'mem:on', 'mem:off', 'mem:identity']) {
+    assert.ok(!stub.commands.has(name), `旧命令 ${name} 应已删除`)
   }
 })
 
@@ -77,7 +135,6 @@ test('mem 工具的 description 覆盖服务端全部关键动词', async () => 
   const stub = await loadExtension()
   const desc = stub.tools.get('mem').description
 
-  // 这些动词曾经全部缺失：模型看不见它们存在，就永远不会用。
   const mustMention = [
     'recall', 'read', 'grep', 'log', 'ls', 'trees', 'status',
     'put', 'write', 'batch',
@@ -85,38 +142,96 @@ test('mem 工具的 description 覆盖服务端全部关键动词', async () => 
     'archive', 'reset', 'lock', 'chmod',
     'remote', 'sync', 'fetch', 'push', 'merge', 'since', 'remind',
     'remote-key', 'remote-secret',
-    'record', 'identity',
+    // 三个本地标记动词：模型看不见就不会用
+    'mark', 'unmark', 'marks',
   ]
   const missing = mustMention.filter((v) => !desc.includes(v))
   assert.deepEqual(missing, [], `description 缺少动词: ${missing.join(', ')}`)
 })
 
-test('/mem:record 在取不到会话 id 时不抛异常', async () => {
-  const stub = await loadExtension()
-  const cmd = stub.commands.get('mem:record')
-  // 空参：只报状态，不写盘
-  await assert.doesNotReject(
-    () => cmd.handler('', makeCmdCtx()),
-    '空参不应抛异常',
-  )
-  // 设本会话模式：这里曾经用裸 ctx，会 ReferenceError
-  await assert.doesNotReject(
-    () => cmd.handler('on', makeCmdCtx()),
-    '/mem:record on 不应抛 ReferenceError（裸 ctx 那个 bug）',
-  )
+test('/mem:load 无参数时报错并列出可用身份', async () => {
+  const { stub, restore } = await loadIsolated({
+    enabled: true,
+    tokens: { writer: 'dummy', reader: 'dummy2' },
+    personas: { writer: { recordScope: 'p@b:record' } },
+  }, 'load-usage')
+  try {
+    const cmd = stub.commands.get('mem:load')
+    const ctx = makeCmdCtx()
+    await assert.doesNotReject(() => cmd.handler('', ctx), '空参不应抛异常')
+    const text = ctx.notifications.map((n) => n.msg).join('\n')
+    assert.match(text, /必须指定身份/)
+    assert.match(text, /writer/)
+    assert.match(text, /reader/)
+  } finally {
+    restore()
+  }
 })
 
-test('/mem:identity 在取不到会话 id 时不抛异常', async () => {
-  const stub = await loadExtension()
-  const cmd = stub.commands.get('mem:identity')
-  await assert.doesNotReject(
-    () => cmd.handler('', makeCmdCtx()),
-    '空参不应抛异常',
-  )
-  await assert.doesNotReject(
-    () => cmd.handler('on', makeCmdCtx()),
-    '/mem:identity on 不应抛 ReferenceError（裸 ctx 那个 bug）',
-  )
+test('/mem:load 名字不存在时报错并列出可用身份', async () => {
+  const { stub, restore } = await loadIsolated({
+    enabled: true,
+    tokens: { writer: 'dummy' },
+    personas: { writer: { recordScope: 'p@b:record' } },
+  }, 'load-bad-name')
+  try {
+    const ctx = makeCmdCtx()
+    await stub.commands.get('mem:load').handler('nobody', ctx)
+    const text = ctx.notifications.map((n) => n.msg).join('\n')
+    assert.match(text, /没有 "nobody" 这张凭证/)
+    assert.match(text, /writer/)
+  } finally {
+    restore()
+  }
+})
+
+test('/mem:load 成功后报出落点；/mem:unload 后完全关闭', async () => {
+  const { stub, restore } = await loadIsolated({
+    enabled: true,
+    tokens: { writer: 'dummy' },
+    personas: { writer: { recordScope: 'p@b:record' } },
+  }, 'load-unload')
+  try {
+    const ctx = makeCmdCtx({ sessionId: 'sess-load-1' })
+    await stub.commands.get('mem:load').handler('writer', ctx)
+    const loaded = ctx.notifications.map((n) => n.msg).join('\n')
+    assert.match(loaded, /已装载 writer/)
+    assert.match(loaded, /记忆库已接入/)
+    assert.match(loaded, /p@b:record/)
+
+    // 接入后 /mem 状态应显示已接入
+    const statusCtx = makeCmdCtx({ sessionId: 'sess-load-1' })
+    await stub.commands.get('mem').handler('', statusCtx)
+    assert.match(statusCtx.notifications.map((n) => n.msg).join('\n'), /记忆库: 已接入/)
+
+    await stub.commands.get('mem:unload').handler('', ctx)
+    assert.match(ctx.notifications.map((n) => n.msg).join('\n'), /已卸下，记忆库关闭/)
+
+    const afterCtx = makeCmdCtx({ sessionId: 'sess-load-1' })
+    await stub.commands.get('mem').handler('', afterCtx)
+    assert.match(afterCtx.notifications.map((n) => n.msg).join('\n'), /记忆库: 未接入/)
+  } finally {
+    restore()
+  }
+})
+
+test('/mem:unload 带参数时报错且不改变状态', async () => {
+  const { stub, restore } = await loadIsolated({
+    enabled: true,
+    tokens: { writer: 'dummy' },
+    personas: { writer: { recordScope: 'p@b:record' } },
+  }, 'unload-args')
+  try {
+    const ctx = makeCmdCtx({ sessionId: 'sess-unload-args' })
+    await stub.commands.get('mem:load').handler('writer', ctx)
+    await stub.commands.get('mem:unload').handler('now', ctx)
+    assert.match(ctx.notifications.map((n) => n.msg).join('\n'), /不接受参数/)
+    const statusCtx = makeCmdCtx({ sessionId: 'sess-unload-args' })
+    await stub.commands.get('mem').handler('', statusCtx)
+    assert.match(statusCtx.notifications.map((n) => n.msg).join('\n'), /记忆库: 已接入/)
+  } finally {
+    restore()
+  }
 })
 
 test('/mem:sync 在服务不可达时给出通知而不崩溃', async () => {
@@ -125,8 +240,157 @@ test('/mem:sync 在服务不可达时给出通知而不崩溃', async () => {
   await assert.doesNotReject(() => cmd.handler('', makeCmdCtx()))
 })
 
+test('mem mark/unmark/marks 本地生效，且守 8KB 上限', async () => {
+  const { stub, restore } = await loadIsolated({ enabled: true }, 'marks')
+  try {
+    const tool = stub.tools.get('mem')
+    const call = (cmd) => tool.execute('t', { cmd })
+
+    const r1 = await call('mark 第一条：数据库选 PostgreSQL')
+    assert.match(r1.content[0].text, /已标记 m1/)
+
+    const r2 = await call('mark 第二条：不回滚已发布的迁移')
+    assert.match(r2.content[0].text, /已标记 m2/)
+
+    const list = await call('marks')
+    assert.match(list.content[0].text, /m1/)
+    assert.match(list.content[0].text, /m2/)
+    assert.match(list.content[0].text, /本会话标记（2 条/)
+
+    const un = await call('unmark m1')
+    assert.match(un.content[0].text, /已取消标记 m1/)
+    const list2 = await call('marks')
+    assert.doesNotMatch(list2.content[0].text, /m1/)
+
+    // 8KB 上限：一次塞 9000 字节必须被拒，而不是悄悄写进去
+    const big = await call('mark ' + 'x'.repeat(9000))
+    assert.equal(big.isError, true)
+    assert.match(big.content[0].text, /8KB/)
+
+    const clear = await call('unmark all')
+    assert.match(clear.content[0].text, /已清空 1 条标记/)
+    const empty = await call('marks')
+    assert.match(empty.content[0].text, /当前没有标记/)
+  } finally {
+    restore()
+  }
+})
+
+test('mem mark 支持 $TEXT 引用（多行/含引号的正文不用自己转义）', async () => {
+  const { stub, restore } = await loadIsolated({ enabled: true }, 'marks-ref')
+  try {
+    const tool = stub.tools.get('mem')
+    const out = await tool.execute('t', {
+      cmd: 'mark $TEXT',
+      vars: { TEXT: '第一行\n第二行 "带引号"' },
+    })
+    assert.match(out.content[0].text, /已标记 m1/)
+    const list = await tool.execute('t', { cmd: 'marks' })
+    assert.match(list.content[0].text, /第一行/)
+  } finally {
+    restore()
+  }
+})
+
+test('session_before_compact 已注册', async () => {
+  const stub = await loadExtension()
+  assert.ok(stub.events.has('session_before_compact'), '应注册 session_before_compact')
+  assert.ok(stub.events.has('session_compact'), 'session_compact 仍保留（压缩后写 fact 层）')
+})
+
+test('session_before_compact：未接入 / 无落点 / 落盘失败都不介入', async () => {
+  // endpoint 不可达：putRecord 一定失败，用来验证安全线。
+  const { stub, restore } = await loadIsolated({
+    endpoint: 'http://127.0.0.1:1',
+    enabled: true,
+    identityName: '',
+    tokens: { writer: 'dummy' },
+    personas: { writer: { recordScope: 'p@b:record' } },
+  }, 'sbc-fail')
+  try {
+    const compact = stub.events.get('session_before_compact')[0]
+    const branchEntries = [
+      { type: 'message', message: { role: 'user', content: '问题一' } },
+      { type: 'message', message: { role: 'assistant', content: '这是一个足够长的回答，用来验证同步确实尝试过落盘。' } },
+    ]
+    const prep = { messagesToSummarize: [1, 2], firstKeptEntryId: 'e1', tokensBefore: 100 }
+    const event = { preparation: prep, branchEntries }
+
+    // 默认 enabled=true 但 identityName 为空 → scopesFor().recordScope 为空 → 不介入
+    assert.equal(await compact(event), undefined, '没有落点不应介入')
+
+    const ctx = makeCmdCtx({ sessionId: 'sess-sbc-fail' })
+    await stub.commands.get('mem:load').handler('writer', ctx)
+    // 已 load，但服务端不可达 → 落盘失败 → 不介入
+    assert.equal(await compact(event), undefined, '落盘失败不应介入')
+
+    // unload 之后彻底不介入
+    await stub.commands.get('mem:unload').handler('', ctx)
+    assert.equal(await compact(event), undefined, 'unload 后不应介入')
+  } finally {
+    restore()
+  }
+})
+
+test('session_before_compact：落盘成功后返回「标记原文 + 丢弃标记」，不调 LLM', async () => {
+  const requests = []
+  const server = createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => { body += c })
+    req.on('end', () => {
+      requests.push({ url: req.url, body })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { content: [{ type: 'text', text: 'ok' }] },
+      }))
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+
+  const { stub, restore } = await loadIsolated({
+    endpoint: `http://127.0.0.1:${port}`,
+    enabled: true,
+    identityName: '',
+    tokens: { writer: 'dummy' },
+    personas: { writer: { recordScope: 'p@b:record' } },
+  }, 'sbc-ok')
+  try {
+    const ctx = makeCmdCtx({ sessionId: 'sess-sbc-ok' })
+    await stub.commands.get('mem:load').handler('writer', ctx)
+    await stub.tools.get('mem').execute('t', { cmd: 'mark 保留这句关键决定' })
+
+    const compact = stub.events.get('session_before_compact')[0]
+    const branchEntries = [
+      { type: 'message', message: { role: 'user', content: '问题一' } },
+      { type: 'message', message: { role: 'assistant', content: '这是一个足够长的回答，用来验证同步确实把完整问答写进了记忆库。' } },
+    ]
+    const out = await compact({
+      preparation: {
+        messagesToSummarize: [{}, {}, {}],
+        turnPrefixMessages: [],
+        firstKeptEntryId: 'entry-42',
+        tokensBefore: 1234,
+      },
+      branchEntries,
+    })
+
+    assert.ok(out?.compaction, '落盘成功应返回自定义 compaction')
+    assert.equal(out.compaction.firstKeptEntryId, 'entry-42')
+    assert.equal(out.compaction.tokensBefore, 1234)
+    assert.match(out.compaction.summary, /保留这句关键决定/, 'mark 原文必须原样在摘要里')
+    assert.match(out.compaction.summary, /3 条消息已在压缩时丢弃/)
+    assert.match(out.compaction.summary, /p@b:record/)
+    assert.ok(requests.length >= 1, '介入前必须至少落盘一次')
+  } finally {
+    restore()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
 test('源码里不存在命令作用域内的裸 ctx 引用', () => {
-  // 静态兜底：防止将来又有人把事件 handler 的写法复制到命令 handler 里。
   const lines = src.split('\n')
   const offenders = []
   let inCmd = false
@@ -159,108 +423,51 @@ test('源码里不存在命令作用域内的裸 ctx 引用', () => {
 })
 
 test('事件流只走 /mcp 的标准订阅，不再有自定义端点', () => {
-  // 事件流本身是合法的：subscriptions/listen 的响应体就是 SSE。
-  // 要禁止的是**第二套通道**——自定义 /events 端点 + 自定义事件名。
   assert.doesNotMatch(src, /\/events/, '不应再连自定义 /events 端点')
   assert.doesNotMatch(src, /startSSEListener/, '不应有自建的 SSE 监听器')
-  // 订阅必须是标准方法名
   assert.match(src, /subscriptions\/listen/, '应使用标准 subscriptions/listen')
   assert.match(src, /notifications\/resources\/updated|parseFrame/, '应解析标准资源变更通知')
 })
 
 test('唤醒策略默认关闭，且任何一种模式都要显式配置', () => {
-  // 默认 off：装上就在后台唤醒 agent 是不可接受的默认值。
   assert.match(src, /mode: 'off'/, 'wake.mode 默认应为 off')
 })
 
 test('去重键用全文哈希而不是前缀截断', () => {
-  // 早先用 text.slice(0,160)：同问不同答会被误判重复而丢弃。
-  assert.doesNotMatch(
-    src,
-    /const key = text\.slice\(/,
-    '去重键不应使用前缀截断',
-  )
+  assert.doesNotMatch(src, /const key = text\.slice\(/, '去重键不应使用前缀截断')
   assert.match(src, /const key = createHash\('sha256'\)\.update\(text/, '去重键应为全文哈希')
 })
 
-test('identityMode=minimal 不联网、注入短、且仍带 MARKER', async () => {
-  // 这一档存在的理由：全量身份约 2KB，小模型（2b~7b）吃掉后剩下的窗口
-  // 不够干活。minimal 只留入口 + 一条纪律，长度必须压到 400 字符以内；
-  // endpoint 故意不可达——minimal 档不该为 2KB 跑一趟网络。
-  //
-  // 必须用带 query 的 import：CONFIG_FILE 是模块加载时读环境变量算出来的，
-  // 前面几个 test 已经加载过 index.js，直接 import 会复用旧路径，测的就不是这一档。
-  const { mkdtempSync, writeFileSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-
-  const dir = mkdtempSync(join(tmpdir(), 'zm-min-'))
-  const cfgPath = join(dir, 'config.json')
-  writeFileSync(cfgPath, JSON.stringify({
+test('注入只有 minimal 一档：短、带 MARKER、不联网取全量身份', async () => {
+  // endpoint 故意不可达：minimal 注入不该为 2.8KB 跑一趟网络。
+  const { stub, restore } = await loadIsolated({
     endpoint: 'http://127.0.0.1:1',
     enabled: true,
-    identity: 'on',
-    identityMode: 'minimal',
     token: 'dummy',
-  }))
-
-  const prevCfg = process.env.ZERO_MEMCP_CONFIG
-  const prevDbg = process.env.ZERO_MEM_DEBUG
-  const prevPath = process.env.ZERO_MEM_DEBUG_PATH
-  process.env.ZERO_MEMCP_CONFIG = cfgPath
-  process.env.ZERO_MEM_DEBUG = '0'
-  process.env.ZERO_MEM_DEBUG_PATH = join(dir, 'dbg.log')
+  }, 'minimal')
   try {
-    const { default: zeroMemcp } = await import('../index.js?mode=minimal')
-    const stub = makePiStub()
-    await zeroMemcp(stub.api)
     const handler = stub.events.get('before_provider_request')[0]
     assert.ok(handler, '应注册 before_provider_request')
     const out = await handler({ payload: { system: 'BASE' } })
     const sys = out?.system || ''
     assert.match(sys, /zero-memcp:identity/, '必须带 MARKER（幂等靠它）')
     assert.match(sys, /recall/, '必须点出 mem 入口')
-    assert.ok(sys.length < 400, `minimal 档注入应短，实际 ${sys.length} 字符`)
-    assert.doesNotMatch(sys, /SKILL|law\//, 'minimal 档不该带全量身份内容')
+    assert.ok(sys.length < 400, `注入应短，实际 ${sys.length} 字符`)
+    assert.doesNotMatch(sys, /SKILL|law\//, '不应带全量身份内容')
     assert.match(sys, /BASE/, '原系统提示必须保住')
   } finally {
-    if (prevCfg === undefined) delete process.env.ZERO_MEMCP_CONFIG
-    else process.env.ZERO_MEMCP_CONFIG = prevCfg
-    if (prevDbg === undefined) delete process.env.ZERO_MEM_DEBUG
-    else process.env.ZERO_MEM_DEBUG = prevDbg
-    if (prevPath === undefined) delete process.env.ZERO_MEM_DEBUG_PATH
-    else process.env.ZERO_MEM_DEBUG_PATH = prevPath
+    restore()
   }
 })
 
 test('provider payload 没有 system 字段时，注入进 messages[0]（ollama/OpenAI 兼容）', async () => {
-  // 实测故障：27b 走 ollama 的 OpenAI 兼容端点，payload 只有 model/messages/stream，
-  // 没有 system。旧代码在这个形态下直接 return——日志里只有 context_with_system
-  // 那条「注入成功」，provider 适配层却根本不读 sections，模型一个字都没看到。
-  const { mkdtempSync, writeFileSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-
-  const dir = mkdtempSync(join(tmpdir(), 'zm-oll-'))
-  const cfgPath = join(dir, 'config.json')
-  writeFileSync(cfgPath, JSON.stringify({
-    endpoint: 'http://127.0.0.1:1', enabled: true, identity: 'on', identityMode: 'minimal', token: 'dummy',
-  }))
-
-  const prevCfg = process.env.ZERO_MEMCP_CONFIG
-  const prevDbg = process.env.ZERO_MEM_DEBUG
-  const prevPath = process.env.ZERO_MEM_DEBUG_PATH
-  process.env.ZERO_MEMCP_CONFIG = cfgPath
-  process.env.ZERO_MEM_DEBUG = '0'
-  process.env.ZERO_MEM_DEBUG_PATH = join(dir, 'dbg.log')
+  const { stub, restore } = await loadIsolated({
+    endpoint: 'http://127.0.0.1:1', enabled: true, token: 'dummy',
+  }, 'ollama')
   try {
-    const { default: zeroMemcp } = await import('../index.js?shape=ollama')
-    const stub = makePiStub()
-    await zeroMemcp(stub.api)
     const bip = stub.events.get('before_provider_request')[0]
     assert.ok(bip, '应注册 before_provider_request')
 
-    // 形态一：messages 里已有 system 消息
     const out = await bip({ payload: { model: 'm', stream: true, messages: [
       { role: 'system', content: 'You are pi.' }, { role: 'user', content: 'hi' },
     ] } })
@@ -268,20 +475,66 @@ test('provider payload 没有 system 字段时，注入进 messages[0]（ollama/
     assert.match(sys, /zero-memcp:identity/, '身份块必须真的进 messages[0]')
     assert.match(sys, /You are pi/, '原系统提示不能被覆盖')
 
-    // 形态二：连 system 消息都没有
     const out2 = await bip({ payload: { model: 'm', messages: [{ role: 'user', content: 'hi' }] } })
     assert.equal(out2.messages[0].role, 'system', '没有 system 消息时应补一条在最前')
     assert.match(String(out2.messages[0].content), /zero-memcp:identity/)
 
-    // 幂等：已经带 MARKER 的请求不该再叠一层
     const again = await bip({ payload: out })
     assert.equal(again, undefined, '已注入过应原样放行（返回 undefined）')
   } finally {
-    if (prevCfg === undefined) delete process.env.ZERO_MEMCP_CONFIG
-    else process.env.ZERO_MEMCP_CONFIG = prevCfg
-    if (prevDbg === undefined) delete process.env.ZERO_MEM_DEBUG
-    else process.env.ZERO_MEM_DEBUG = prevDbg
-    if (prevPath === undefined) delete process.env.ZERO_MEM_DEBUG_PATH
-    else process.env.ZERO_MEM_DEBUG_PATH = prevPath
+    restore()
+  }
+})
+
+test('桌面块只进 system 前缀：对话消息一个字不动', async () => {
+  const { stub, restore } = await loadIsolated(
+    { endpoint: 'http://127.0.0.1:1', enabled: true, token: 'dummy', desk: { enabled: true } },
+    'desk-sys',
+  )
+  try {
+    const bip = stub.events.get('before_provider_request')[0]
+    const payload = {
+      system: 'BASE',
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'ok' },
+      ],
+    }
+    const out = await bip({ payload })
+    assert.match(String(out.system), /zero-memcp:desk/, '桌面必须在 system 里')
+    assert.match(String(out.system), /坐标 · /, '坐标行在')
+    assert.equal(out.messages[0].content, 'hi', '用户消息不许被碰')
+    assert.equal(out.messages[1].content, 'ok', '助手消息不许被碰')
+    assert.ok(!JSON.stringify(out.messages).includes('zero-memcp:desk'), '对话消息里不许出现桌面')
+  } finally {
+    restore()
+  }
+})
+
+test('桌面块：关掉就没有；状态不变时两次注入逐字节相同', async () => {
+  const on = await loadIsolated(
+    { endpoint: 'http://127.0.0.1:1', enabled: true, token: 'dummy', desk: { enabled: true } },
+    'desk-stable',
+  )
+  try {
+    const bip = on.stub.events.get('before_provider_request')[0]
+    const a = await bip({ payload: { system: 'BASE' } })
+    const b = await bip({ payload: { system: 'BASE' } })
+    assert.ok(a.system.includes('zero-memcp:desk'))
+    assert.equal(a.system, b.system, '状态没变，桌面必须逐字节相同（前缀缓存）')
+    assert.match(a.system, /会话=oneshot|会话=/, '坐标行在')
+  } finally {
+    on.restore()
+  }
+  const off = await loadIsolated(
+    { endpoint: 'http://127.0.0.1:1', enabled: true, token: 'dummy', desk: { enabled: false } },
+    'desk-off',
+  )
+  try {
+    const bip = off.stub.events.get('before_provider_request')[0]
+    const out = await bip({ payload: { system: 'BASE' } })
+    assert.ok(!String(out?.system || '').includes('zero-memcp:desk'), '显式关掉后不许有桌面')
+  } finally {
+    off.restore()
   }
 })

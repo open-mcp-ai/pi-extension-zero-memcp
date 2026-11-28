@@ -45,7 +45,8 @@ export async function probeTerm(endpoint, token, cmd, timeoutMs = 5000) {
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name: 'term', arguments: { cmd } },
+        // 服务端 v0.2.19 起工具名就是 mem（不留兼容别名）。
+        params: { name: 'mem', arguments: { cmd } },
       }),
       signal: AbortSignal.timeout(timeoutMs),
     })
