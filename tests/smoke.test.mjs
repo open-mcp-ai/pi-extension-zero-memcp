@@ -538,3 +538,87 @@ test('桌面块：关掉就没有；状态不变时两次注入逐字节相同',
     off.restore()
   }
 })
+
+// scope 列表里的 `||` 回落链必须被拆开。
+//
+// 文档里的回落链是 shell 写法：
+//   recall $Q --scope A || recall $Q --scope B
+// 而有人会把这整条链原样粘进 config.json 的**一个**数组元素里。于是插件
+// 拿 "A||B||C" 当一条地址去查，服务端解析出分支名 "main||BlackEggAI/…"，
+// 必然查不到——失败又被 catch 吞掉，表现为「检索静默失效」，看着一切正常。
+// 实测（3060 上简的配置）doctor 报：
+//   ✗ recallScopes: 没有分支 main||BlackEggAI/zero@main.chat||…
+test('scope 列表里带 || 的回落链被拆成多条地址', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  if (!/function splitScopes\s*\(/.test(src)) {
+    assert.fail('index.js 里没有 splitScopes：带 || 的配置会静默失效')
+  }
+  // 直接跑函数体：用 vm 取出定义，避免为了一个纯函数把模块整体加载起来。
+  const vm = await import('node:vm')
+  const body = src.match(/function splitScopes\(list\)\s*\{[\s\S]*?\n\}/)
+  assert.ok(body, '没抓到 splitScopes 的定义')
+  const fn = vm.runInNewContext(body[0] + '; splitScopes')
+  assert.deepEqual(
+    fn(['A||B||C']),
+    ['A', 'B', 'C'],
+    '单个元素里带 || 应拆成三条',
+  )
+  assert.deepEqual(fn(['A', ' B ', '', 'C']), ['A', 'B', 'C'], '去空白、丢空项')
+  assert.deepEqual(fn('not-an-array'), [], '非数组返回空')
+})
+
+// 未接入时的提示必须告诉人「敲哪条命令」，并列出可选身份。
+//
+// 默认值改成 config.enabled=false 之后（显式装载才成为我），每个新会话打开
+// 都会走到这个分支。此时若只说「zero-memcp 已禁用（config.enabled=false）」，
+// 人会以为装错了东西；真正需要说的只有一件事——/mem:load <身份名>。
+test('未接入时的提示给出装载命令与可选身份', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const at = src.indexOf('if (!isSessionEnabled(cfg)) {\n        // 未接入时要回答')
+  assert.ok(at > 0, '没找到未接入分支')
+  const branch = src.slice(at, at + 900)
+  assert.match(branch, /\/mem:load/, '提示里必须给出装载命令')
+  assert.match(branch, /personas/, '提示里必须列出可选身份')
+  assert.doesNotMatch(
+    branch,
+    /已禁用（config\.enabled=false）/,
+    '不该再把人引向「已禁用」这个结论',
+  )
+})
+
+// 默认值必须是「不接入」。
+//
+// 这条测试守的是一件很容易被"顺手改回去"的事：DEFAULTS.enabled 曾是 true，
+// 而 sessionEnabled 初始为 null 会回落到它 —— 于是**打开任何一个 pi 会话，
+// 里面就已经是主人那个身份了**，读写权随手发放。主人要的是显式挂载。
+//
+// DEFAULTS 没有导出（index.js 是给 pi 加载的单体模块，import 会跑它的模块级
+// 代码，测试里不碰），所以这里按源码结构断言：DEFAULTS 那个对象字面量里
+// enabled 必须是 false。这是结构断言，不是行为断言——行为由 /mem:load 的
+// 那条测试覆盖。
+test('DEFAULTS.enabled 必须是 false（显式挂载才是身份）', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const at = src.indexOf('const DEFAULTS = {')
+  assert.ok(at > 0, '没找到 DEFAULTS')
+  // 取到配对的收尾大括号：DEFAULTS 内部没有嵌套对象字面量以外的大括号，
+  // 用「顶格 }」作结束标记。
+  const end = src.indexOf('\n}\n', at)
+  assert.ok(end > at, '没找到 DEFAULTS 的收尾')
+  const block = src.slice(at, end)
+  // 只断言**顶层**那一个 enabled：DEFAULTS 里还有 desk.enabled / desk.water，
+  // 那是桌面块总开关，和「身份接入」无关，把它们一并禁掉是错的断言。
+  // 顶层字段在块内没有缩进（两格缩进的是嵌套对象的字段）。
+  assert.match(
+    block,
+    /^  enabled:\s*false,/m,
+    'DEFAULTS.enabled 必须是 false：否则每开一个 pi 会话就自动装上身份',
+  )
+  assert.doesNotMatch(
+    block,
+    /^  enabled:\s*true,/m,
+    'DEFAULTS 顶层不该再有 enabled: true（desk.enabled 另算，它是两格以上缩进）',
+  )
+})

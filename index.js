@@ -1203,6 +1203,15 @@ const DEFAULTS = {
   // 顺序就是优先级，用 '||' 连成一条回落链：上层查到了就停，
   // 查不到才付下一层的代价。空列表表示不分层，走单次全局检索。
   recallScopes: [],
+  // 默认**不接入**：打开一个 pi 会话不等于「里面是某个身份」。
+  //
+  // 主人定的原则：显式挂载才是他。/mem:load <身份名> 装载，/mem:unload 卸下。
+  // 身份是一张能在若干项目里读写的凭证，默认发给每一个会话等于
+  // 「随手开个 pi 就拿到他的记忆读写权」——那不是方便，是失控。
+  //
+  // 早先这里是 true，而 sessionEnabled 初始为 null 会回落到它，
+  // 于是每个会话一开就被装上。这个默认值就是那个行为的来源。
+  enabled: false,
   // 分层回落时每层最多取几条。比 recallLimit 略大，因为落空是常态。
   recallScopeLimit: 3,
   // 分层落点：不同性质的内容写进不同的分支。
@@ -1227,7 +1236,6 @@ const DEFAULTS = {
   // 分层回落的总超时。比单次 recall 宽松：一次三层回落最多要做三次
   // 检索，200ms 会把正常查询误判成超时（超时=静默丢弃，看起来像没记忆）。
   recallLayerTimeoutMs: 2000,
-  enabled: true,
   // 默认不在会话启动时自动同步。记忆是权利不是义务：默认听完就忘，
   // 用户 /mem:load 之后才每轮自动写；/mem:sync 任何时候都能手动补一次。
   syncSessionOnStart: false,
@@ -1364,7 +1372,7 @@ function scopesFor(cfg, identityName) {
       recordScope: p.recordScope || '',
       thoughtScope: p.thoughtScope || '',
       factScope: p.factScope || '',
-      recallScopes: Array.isArray(p.recallScopes) ? p.recallScopes.filter(Boolean) : [],
+      recallScopes: splitScopes(p.recallScopes),
     }
   }
   // 旧单身份配置兼容
@@ -1373,8 +1381,36 @@ function scopesFor(cfg, identityName) {
     recordScope: cfg?.recordScope || '',
     thoughtScope: cfg?.thoughtScope || '',
     factScope: cfg?.factScope || '',
-    recallScopes: Array.isArray(cfg?.recallScopes) ? cfg.recallScopes.filter(Boolean) : [],
+    recallScopes: splitScopes(cfg?.recallScopes),
   }
+}
+
+/**
+ * 把配置里的 scope 列表归一成**真正的**地址数组。
+ *
+ * 为什么需要它：文档里的回落链是 shell 写法
+ *   recall $Q --scope A || recall $Q --scope B
+ * 而有人会把这整条链原样粘进 config.json 的一个数组元素里：
+ *   "recallScopes": ["A||B||C||D"]
+ * 于是插件拿着 "A||B||C||D" 当一条地址去查，服务端解析出分支名
+ * "main||BlackEggAI/zero@main.chat||…"，必然查不到——而失败被 catch 吞掉，
+ * 表现为「检索这一层静默失效，回落继续往下走」，看起来一切正常。
+ * 实测（3060 上简的配置）doctor 报：
+ *   ✗ recallScopes: BlackEggAI/zero 上没有分支 main||BlackEggAI/zero@main.chat||…
+ *
+ * 所以在这里两种写法都认：数组多元素、或单个元素里带 ||。拆分后去空白、
+ * 丢空项。这层容错比「要求配置必须写对」可靠——配置是手写的，而失败是静默的。
+ */
+export function splitScopes(list) {
+  if (!Array.isArray(list)) return []
+  const out = []
+  for (const raw of list) {
+    for (const part of String(raw == null ? '' : raw).split('||')) {
+      const s = part.trim()
+      if (s) out.push(s)
+    }
+  }
+  return out
 }
 
 /** 取当前生效的凭证：具名凭证优先，否则默认凭证。 */
@@ -4000,12 +4036,19 @@ export default function zeroMemcp(pi) {
       // 承诺的一部分，留一个直通服务端的后门就等于没关。本地方言 verb
       // （mark/unmark/marks/status）已经在上面处理完了。
       if (!isSessionEnabled(cfg)) {
+        // 未接入时要回答「那我该怎么办」，不是「你被禁用了」。
+        //
+        // 默认值改成 config.enabled=false 之后，「显式装载才成为我」就是常态：
+        // 每个新会话打开都会走到这里。此时说「已禁用」会让人以为装错了东西，
+        // 而真正需要说的只有一件事——敲哪条命令。
+        const names = Object.keys(cfg?.personas || {})
+        const hint = names.length
+          ? `可选：${names.join(', ')}`
+          : '还没配置身份（config.json 的 personas 一节）'
         return {
           content: [{
             type: "text",
-            text: cfg.enabled
-              ? '记忆库未接入（/mem:unload 状态）：先 /mem:load <name> 再读写。'
-              : 'zero-memcp 已禁用（config.enabled=false）',
+            text: `记忆库未接入：先 /mem:load <身份名> 再读写。${hint}`,
           }],
           isError: true,
         }

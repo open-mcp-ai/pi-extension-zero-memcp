@@ -18,6 +18,7 @@ import {
   parseWhoami,
   scopeCovered,
 } from './probe-lib.js'
+import { splitScopes } from '../index.js'
 
 const CONFIG_FILE = process.env.ZERO_MEMCP_CONFIG || join(homedir(), '.zero-memcp', 'config.json')
 const CLOCK_FILE = process.env.ZERO_MEMCP_CLOCK || join(homedir(), '.zero-memcp', 'clock.json')
@@ -74,8 +75,10 @@ export function declaredScopes(cfg) {
   push(src.recordScope, 'recordScope（问答落点）', 'w')
   push(src.factScope, 'factScope（摘要落点）', 'w')
   push(src.thoughtScope, 'thoughtScope（思维链落点）', 'w')
-  const scopes = Array.isArray(src.recallScopes) ? src.recallScopes : []
-  for (const s of scopes) push(s, 'recallScopes（召回链）', 'r')
+  // 必须走 index.js 的 splitScopes：配置里常把整条回落链写成
+  // 一个元素（"A||B||C"），照原样拿去校验会报「没有分支 main||A@main.chat||…」，
+  // 而运行时其实已经拆开了。体检工具和运行时用两套解析，报出来的红就是假的。
+  for (const s of splitScopes(src.recallScopes)) push(s, 'recallScopes（召回链）', 'r')
   return out
 }
 
