@@ -3601,10 +3601,13 @@ export default function zeroMemcp(pi) {
     description: '装载身份：/mem:load <name>（接入记忆库 + 自动记录 + 压缩丢弃）',
     handler: async (args, cmdCtx) => {
       const cfg = await cfgPromise
-      if (!cfg.enabled) {
-        cmdCtx?.ui?.notify?.('zero-memcp 已禁用（config.enabled=false）', 'warning')
-        return
-      }
+      // config.enabled=false 是**默认值**，意思只有一条：新会话不自动接入。
+      // 它不是「禁止装载」——/mem:load 存在的全部意义就是显式接入。
+      //
+      // 早先这里直接 return 并报「已禁用」，于是默认配置下没人能手动装载：
+      // 用户敲 /mem:load 得到「已禁用」，看起来像凭证没配好，实际上 tokens
+      // 齐全、服务端也在。想彻底不加载这个扩展，做法是别把它放在
+      // extensions/ 里，不是把 enabled 设 false。
       const raw = String(args || '').trim()
       if (!raw) {
         const avail = Object.keys(cfg.tokens || {}).sort()
