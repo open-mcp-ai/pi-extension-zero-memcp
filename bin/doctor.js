@@ -18,9 +18,11 @@ import {
   parseWhoami,
   scopeCovered,
 } from './probe-lib.js'
-import { splitScopes } from '../index.js'
+import { splitScopes, configCandidates, parseTOML } from '../index.js'
 
-const CONFIG_FILE = process.env.ZERO_MEMCP_CONFIG || join(homedir(), '.zero-memcp', 'config.json')
+// 配置文件按「就近优先」解析：项目目录的 .zero-memcp.toml 覆盖 ~/.zero-memcp.toml。
+// 体检必须和运行时用同一套查找，否则报出来的红是假的。
+const CONFIG_FILE = configCandidates()[0]?.path || join(homedir(), '.zero-memcp.toml')
 const CLOCK_FILE = process.env.ZERO_MEMCP_CLOCK || join(homedir(), '.zero-memcp', 'clock.json')
 const WM_DIR = process.env.ZERO_MEMCP_WM_DIR || join(homedir(), '.zero-memcp', 'wm')
 
@@ -72,9 +74,10 @@ export function declaredScopes(cfg) {
   const persona = (cfg.personas && cfg.identityName && cfg.personas[cfg.identityName]) || null
   const src = persona || cfg
 
-  push(src.recordScope, 'recordScope（问答落点）', 'w')
-  push(src.factScope, 'factScope（摘要落点）', 'w')
-  push(src.thoughtScope, 'thoughtScope（思维链落点）', 'w')
+  // 这三个都是自动落盘（服务端补时间桶），所以查 x：w 是「自己指名路径」的 write。
+  push(src.recordScope, 'recordScope（问答落点）', 'x')
+  push(src.factScope, 'factScope（摘要落点）', 'x')
+  push(src.thoughtScope, 'thoughtScope（思维链落点）', 'x')
   // 必须走 index.js 的 splitScopes：配置里常把整条回落链写成
   // 一个元素（"A||B||C"），照原样拿去校验会报「没有分支 main||A@main.chat||…」，
   // 而运行时其实已经拆开了。体检工具和运行时用两套解析，报出来的红就是假的。
@@ -84,7 +87,7 @@ export function declaredScopes(cfg) {
 
 async function readJson(path) {
   try {
-    return JSON.parse(await readFile(path, 'utf8'))
+    return parseTOML(await readFile(path, 'utf8'))
   } catch {
     return null
   }
@@ -99,7 +102,7 @@ async function main() {
   zero-memcp-doctor [选项]
 
 选项:
-  -c, --config <path>   配置文件路径（默认 ~/.zero-memcp/config.json）
+  -c, --config <path>   配置文件路径（默认就近查找 .zero-memcp.toml）
       --text <text>     联想探针用的话题（默认「记忆服务器」）
       --probe-write     额外验证写路径（会写一条诊断内容到 recordScope）
       --json            输出机器可读结果
@@ -203,8 +206,8 @@ async function main() {
           'bad',
           s.label,
           `${s.scope} —— ${r.reason}`,
-          s.need === 'w'
-            ? '写入会被服务端拒绝且静默失败。要么改 scope，要么让管理员把该分支加入凭证挂载表'
+          s.need === 'x'
+            ? '自动落盘会被服务端拒绝。要么改 scope，要么让管理员把该分支加入凭证挂载表'
             : '检索这一层会被拒，回落链继续往下找'
         )
       }

@@ -14,7 +14,6 @@
   "files": [
     "index.js",
     "bin/",
-    "config.example.json",
     "README.md",
     "LICENSE"
   ],

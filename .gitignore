@@ -13,3 +13,4 @@ yarn-error.log*
 
 # Local config (contains endpoint/profile, may be machine-specific)
 config.json
+zm*.mjs

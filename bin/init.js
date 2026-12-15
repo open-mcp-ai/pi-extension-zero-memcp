@@ -10,6 +10,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createInterface } from 'node:readline/promises'
+import { stringifyTOML } from '../index.js'
 import {
   normEndpoint,
   probeHealth,
@@ -17,7 +18,7 @@ import {
   parseWhoami,
 } from './probe-lib.js'
 
-const DEFAULT_CONFIG_PATH = process.env.ZERO_MEMCP_CONFIG || join(homedir(), '.zero-memcp', 'config.json')
+const DEFAULT_CONFIG_PATH = process.env.ZERO_MEMCP_CONFIG || join(homedir(), '.zero-memcp.toml')
 
 export function parseArgs(argv) {
   const opts = {
@@ -176,7 +177,7 @@ async function main() {
   const finalCfg = buildConfig({ endpoint, token, identity, existing })
   const dir = opts.config.slice(0, Math.max(0, opts.config.lastIndexOf('/')))
   if (dir) await mkdir(dir, { recursive: true })
-  await writeFile(opts.config, JSON.stringify(finalCfg, null, 2) + '\n', 'utf8')
+  await writeFile(opts.config, stringifyTOML(finalCfg) + '\n', 'utf8')
 
   console.log(`\n✓ 配置已写入 ${opts.config}`)
   console.log(`  - 服务端: ${finalCfg.endpoint}`)

@@ -34,13 +34,13 @@
 //   它拿到完整转录（含 system），返回什么就用什么。系统消息保持在 index 0，
 //   把身份块拼在它的开头，就是"会话开头 / 压缩后的开头"这个位置。
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
-import { appendFileSync, readFileSync, writeFileSync, mkdirSync, statSync, unlinkSync, renameSync, openSync } from 'node:fs'
+import { appendFileSync, readFileSync, writeFileSync, mkdirSync, statSync, unlinkSync, renameSync, openSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import net from 'node:net'
 import { createServer as createHttpServer } from 'node:http'
 import { homedir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { join, dirname, resolve as pathResolve } from 'node:path'
 
 /** 插件版本号。由 status 命令报出，排查版本时唯一不需要猜的依据。 */
 const VERSION = '0.2.0'
@@ -159,9 +159,186 @@ export function createWakeHttpServer({ token = '', inject, log = () => {} } = {}
   })
 }
 
-const CONFIG_FILE = process.env.ZERO_MEMCP_CONFIG || join(homedir(), '.zero-memcp', 'config.json')
 
-// 记忆版本号锚点（记录当前感知到的 docs_indexed 总数）
+// ── 配置的位置 ────────────────────────────────────────────────
+//
+// 三层，后找到的盖前面的（低 → 高）：
+//   1. ~/.zero-memcp.toml                       全局：凭证、身份、默认落点
+//   2. <cwd> 或任一父目录的 .zero-memcp.toml    项目级：覆盖 watch / scope / desk
+//   3. ZERO_MEMCP_CONFIG 指向的文件             显式指定，只读它一个，不合并
+//
+// 为什么不级联每一层目录：只有「全局 + 最近的项目」两层，再多就会变成
+// 「这个字段到底是哪份文件说了算」的推理游戏。就近的那份赢。
+//
+// 为什么是 TOML：这份配置是人和 AI 都要改的东西。JSON 没有注释、每行
+// 都要引号和逗号，改一个值手滑就整份读不出来。
+
+/** 从 cwd 向上找第一个项目级 .zero-memcp.toml。 */
+export function findProjectToml(cwd = process.cwd()) {
+  let dir = pathResolve(cwd)
+  for (;;) {
+    const p = join(dir, '.zero-memcp.toml')
+    if (existsSync(p)) return p
+    const parent = dirname(dir)
+    if (parent === dir) return ''
+    dir = parent
+  }
+}
+
+/** 按优先级从低到高返回要读的配置文件。 */
+export function configCandidates(cwd = process.cwd()) {
+  const env = process.env.ZERO_MEMCP_CONFIG
+  if (env) return [{ path: env, kind: 'env' }]
+  const out = []
+  const homeToml = join(homedir(), '.zero-memcp.toml')
+  if (existsSync(homeToml)) out.push({ path: homeToml, kind: 'home' })
+  const projToml = findProjectToml(cwd)
+  if (projToml && projToml !== homeToml) out.push({ path: projToml, kind: 'project' })
+  return out
+}
+
+/**
+ * 最小 TOML 解析器：刚好覆盖这份配置需要的语法。
+ *
+ * 支持：注释、[table] / [table.sub]、key = value、
+ *      "基础字符串"（含 \n \t \" \\ 转义）、'字面量字符串'、
+ *      整数 / 浮点 / true / false、数组（可跨行、可尾逗）。
+ * 不支持：日期、内联表、[[数组表]]、多行字符串。需要时再加，别一次吞太多。
+ */
+export function parseTOML(src) {
+  const root = {}
+  let table = root
+  const lines = String(src).split(/\r?\n/)
+  let i = 0
+
+  const splitKey = (raw) => {
+    const out = []
+    let buf = ''
+    let quote = ''
+    for (const ch of raw) {
+      if (quote) {
+        if (ch === quote) quote = ''
+        else buf += ch
+        continue
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue }
+      if (ch === '.') { out.push(buf.trim()); buf = ''; continue }
+      buf += ch
+    }
+    if (buf.trim() || !out.length) out.push(buf.trim())
+    return out.filter((x) => x !== '')
+  }
+
+  const ensureTable = (parts) => {
+    let cur = root
+    for (const p of parts) {
+      if (cur[p] === undefined) cur[p] = {}
+      if (typeof cur[p] !== 'object' || Array.isArray(cur[p])) {
+        throw new Error(`toml: ${parts.join('.')} 已经是标量，不能再当表`)
+      }
+      cur = cur[p]
+    }
+    return cur
+  }
+
+  const parseValue = (raw) => {
+    const v = raw.trim()
+    if (v.startsWith('"')) {
+      if (!v.endsWith('"') || v.length < 2) throw new Error('toml: 未闭合的字符串')
+      const body = v.slice(1, -1)
+      let out = ''
+      for (let k = 0; k < body.length; k++) {
+        const c = body[k]
+        if (c !== '\\') { out += c; continue }
+        const n = body[++k]
+        if (n === 'n') out += '\n'
+        else if (n === 't') out += '\t'
+        else if (n === 'r') out += '\r'
+        else if (n === '"') out += '"'
+        else if (n === '\\') out += '\\'
+        else out += n
+      }
+      return out
+    }
+    if (v.startsWith("'")) {
+      if (!v.endsWith("'") || v.length < 2) throw new Error('toml: 未闭合的字面量字符串')
+      return v.slice(1, -1)
+    }
+    if (v.startsWith('[')) {
+      if (!v.endsWith(']')) throw new Error('toml: 未闭合的数组')
+      const body = v.slice(1, -1).trim()
+      if (!body) return []
+      // 按顶层逗号切（字符串里的逗号不算）
+      const items = []
+      let buf = ''
+      let quote = ''
+      let depth = 0
+      for (const ch of body) {
+        if (quote) {
+          buf += ch
+          if (ch === quote) quote = ''
+          continue
+        }
+        if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue }
+        if (ch === '[') depth++
+        if (ch === ']') depth--
+        if (ch === ',' && depth === 0) { items.push(buf.trim()); buf = ''; continue }
+        buf += ch
+      }
+      if (buf.trim()) items.push(buf.trim())
+      return items.filter((x) => x !== '').map(parseValue)
+    }
+    if (v === 'true') return true
+    if (v === 'false') return false
+    if (/^[+-]?\d+$/.test(v)) return Number.parseInt(v, 10)
+    if (/^[+-]?\d*\.\d+$/.test(v)) return Number.parseFloat(v)
+    throw new Error(`toml: 无法解析的值 ${JSON.stringify(v)}`)
+  }
+
+  while (i < lines.length) {
+    let line = lines[i]
+    i++
+    // 去注释（字符串里的 # 不算）
+    let quote = ''
+    let cut = -1
+    for (let k = 0; k < line.length; k++) {
+      const ch = line[k]
+      if (quote) { if (ch === quote) quote = ''; continue }
+      if (ch === '"' || ch === "'") { quote = ch; continue }
+      if (ch === '#') { cut = k; break }
+    }
+    if (cut >= 0) line = line.slice(0, cut)
+    line = line.trim()
+    if (!line) continue
+
+    if (line.startsWith('[')) {
+      const name = line.replace(/^\[+/, '').replace(/\]+$/, '').trim()
+      table = ensureTable(splitKey(name))
+      continue
+    }
+
+    const eq = line.indexOf('=')
+    if (eq < 0) throw new Error(`toml: 缺少 = 的行 ${JSON.stringify(line)}`)
+    const key = splitKey(line.slice(0, eq))
+    let rest = line.slice(eq + 1).trim()
+
+    // 数组可能跨行：把方括号配平为止
+    const openCount = (s) => (s.match(/\[/g) || []).length
+    const closeCount = (s) => (s.match(/\]/g) || []).length
+    while (openCount(rest) > closeCount(rest) && i < lines.length) {
+      rest += ' ' + lines[i].replace(/#.*$/, '').trim()
+      i++
+    }
+
+    let target = table
+    for (const p of key.slice(0, -1)) {
+      if (target[p] === undefined) target[p] = {}
+      target = target[p]
+    }
+    target[key[key.length - 1]] = parseValue(rest)
+  }
+  return root
+}
 const CLOCK_FILE = process.env.ZERO_MEMCP_CLOCK || join(homedir(), '.zero-memcp', 'clock.json')
 
 // 上传水位。
@@ -1221,18 +1398,22 @@ const DEFAULTS = {
   // 读取的价值取决于写入时有没有保住「这是结论 / 这是原话 / 这是推演」
   // 这个区别。
   //
-  //   recordScope：一问一答（默认落点）
+  //   recordScope：一问一答 + 思维链（同一轮的 q/a/t 都落这一个目录）
   //   factScope  ：compaction 摘要——Pi 压缩时产出的提炼结论
   //
   // 留空表示不分层，走 put 的默认落点（由服务端的 stream 策略决定）。
   recordScope: '',
   factScope: '',
-  // thoughtScope：推理链落点。留空表示不记录思考。
+  // recordThinking：记不记录思维链。
   //
-  // 体积是问答的 4~5 倍（历史数据里 thinking 占全部正文的 71.7%），
-  // 所以它排在回落链最后一环：只有事实层和记录层都没答案时才会被翻出来，
-  // 不占日常召回的成本。
-  thoughtScope: '',
+  // 它早先是一个**落点**（thoughtScope），那是错的：一轮的 q/a/t 由
+  // 同一次 putRound 用同一个 target 写出，思维链的落点根本不可能与
+  // 问答不同。配成两个值只留一个后果——不一致时思维链静默落到另一棵树，
+  // 而召回命中那片思维链时，它旁边没有问答。
+  //
+  // 所以这里只剩一个真问题：记，还是不记。体积是问答的 4~5 倍
+  // （历史数据里 thinking 占全部正文的 71.7%），关掉它是最省的一刀。
+  recordThinking: true,
   // 分层回落的总超时。比单次 recall 宽松：一次三层回落最多要做三次
   // 检索，200ms 会把正常查询误判成超时（超时=静默丢弃，看起来像没记忆）。
   recallLayerTimeoutMs: 2000,
@@ -1256,16 +1437,19 @@ const DEFAULTS = {
   tokens: {},
   // 资源变更唤醒策略。
   //
-  //   mode: off | notify | continue | loop
-  //     off      不订阅，不唤醒（默认）
-  //     notify   只累积；下一轮 context 注入一行提示，零额外 token
+  //   mode: notify | continue | loop（都是配置，不是会话里的开关）
+  //     notify   只累积；下一轮 context 注入一行提示，零额外 token（默认）
   //     continue 空闲时唤醒一轮，忽略自己写的（origin 过滤）
   //     loop     不过滤 origin —— 允许自激。必须配 maxChain 熔断
+  //
+  // 为什么默认 not notify 而不是 off：watch 已经写明了「关注哪几棵树」，
+  // 再要求一个「打开」动作就是把同一件事说两遍——而且忘了打开的代价是
+  // 静默错过，不会报错。配了 watch 就该 watch。
   //
   // cooldownMs 是两次唤醒之间的最小间隔；maxChain 是连续唤醒上限，
   // 达到即停（无人值守时防止无限烧 token）。loop 模式下链长跨轮累积。
   wake: {
-    mode: 'off',
+    mode: 'notify',
     cooldownMs: 60000,
     maxChain: 0,
   },
@@ -1300,28 +1484,71 @@ const DEFAULTS = {
   channel: '',
 }
 
-async function loadConfig() {
-  try {
-    return { ...DEFAULTS, ...JSON.parse(await readFile(CONFIG_FILE, 'utf8')) }
-  } catch {
-    return { ...DEFAULTS }
+/** 把配置对象写成 TOML。只处理这份配置用到的形状：标量 / 数组 / 嵌套表。 */
+export function stringifyTOML(obj, path = '') {
+  const isTable = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+  const esc = (s) =>
+    '"' +
+    String(s)
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\n/g, '\\n')
+      .replace(/\t/g, '\\t')
+      .replace(/\r/g, '\\r') +
+    '"'
+  const val = (v) => {
+    if (typeof v === 'boolean') return v ? 'true' : 'false'
+    if (typeof v === 'number') return String(v)
+    if (typeof v === 'string') return esc(v)
+    if (Array.isArray(v)) return '[' + v.map(val).join(', ') + ']'
+    return esc(String(v))
   }
+  const own = []
+  const tables = []
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (isTable(v)) continue
+    own.push(`${k} = ${val(v)}`)
+  }
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (!isTable(v)) continue
+    const full = path ? `${path}.${k}` : k
+    tables.push('', `[${full}]`, stringifyTOML(v, full))
+  }
+  return [...own, ...tables].join('\n')
 }
 
-/** 修改并写回全局 config.json */
-async function saveGlobalConfig(patch) {
-  try {
-    let cur = {}
+/** 最近一次真正读到的配置文件，供 status / 报错说明「这份配置从哪来」。 */
+let lastConfigSources = []
+
+async function loadConfig() {
+  const merged = { ...DEFAULTS }
+  const sources = []
+  for (const cand of configCandidates()) {
+    let raw
     try {
-      cur = JSON.parse(await readFile(CONFIG_FILE, 'utf8'))
-    } catch {}
-    const updated = { ...cur, ...patch }
-    await mkdir(join(homedir(), '.zero-memcp'), { recursive: true })
-    await writeFile(CONFIG_FILE, JSON.stringify(updated, null, 2) + String.fromCharCode(10), 'utf8')
-    return updated
-  } catch (err) {
-    throw new Error(`保存全局配置失败: ${err.message}`)
+      raw = await readFile(cand.path, 'utf8')
+    } catch {
+      continue
+    }
+    let obj
+    try {
+      // 以 .json 结尾的配置仍然读 JSON。
+      //
+      // 为什么不能只认 TOML：这份配置曾经只有 JSON 一种形式，
+      // 那些文件还在用户机器上（以及测试里现场写的）。
+      // 只认 TOML 的后果不是「读不到配置」，而是**启动就报错**：
+      // 一个旧格式的存在就能把扩展卡死。
+      obj = /\.json$/i.test(cand.path) ? JSON.parse(raw) : parseTOML(raw)
+    } catch (err) {
+      // 配置文件写坏了必须可见：静默回落到默认值，表现是「我配的东西全没生效」，
+      // 那种失败查起来比重启一次贵得多。
+      throw new Error(`${cand.path}: ${err.message}`)
+    }
+    sources.push(cand)
+    Object.assign(merged, obj)
   }
+  lastConfigSources = sources
+  return merged
 }
 
 /**
@@ -1362,7 +1589,7 @@ function scopesFor(cfg, identityName) {
   // '' 是「已经在会话里明确卸下」。
   const explicitName = identityName === undefined || identityName === null ? activeIdentityName : identityName
   if (explicitName === '') {
-    return { persona: '', recordScope: '', thoughtScope: '', factScope: '', recallScopes: [] }
+    return { persona: '', recordScope: '', recordThinking: false, factScope: '', recallScopes: [] }
   }
   const name = identityName ?? activeIdentityName ?? cfg?.identityName ?? ''
   const p = (cfg?.personas && name && cfg.personas[name]) || null
@@ -1370,7 +1597,7 @@ function scopesFor(cfg, identityName) {
     return {
       persona: name,
       recordScope: p.recordScope || '',
-      thoughtScope: p.thoughtScope || '',
+      recordThinking: thinkingOn(p, cfg),
       factScope: p.factScope || '',
       recallScopes: splitScopes(p.recallScopes),
     }
@@ -1379,10 +1606,26 @@ function scopesFor(cfg, identityName) {
   return {
     persona: name || 'default',
     recordScope: cfg?.recordScope || '',
-    thoughtScope: cfg?.thoughtScope || '',
+    recordThinking: thinkingOn(cfg, cfg),
     factScope: cfg?.factScope || '',
     recallScopes: splitScopes(cfg?.recallScopes),
   }
+}
+
+/**
+ * 记不记思维链：新键 recordThinking，旧键 thoughtScope 当开关兼容。
+ *
+ * 旧配置里 thoughtScope 写的是落点（例如 "...:thought"）。那个值现在是
+ * 死信息——一轮的 q/a/t 必须落同一个目录——但**非空**仍然表达了
+ * 「当时是想记的」，所以按非空当 true，不让人升级配置时丢掉思维链。
+ */
+function thinkingOn(primary, fallback) {
+  for (const src of [primary, fallback]) {
+    if (!src) continue
+    if (typeof src.recordThinking === 'boolean') return src.recordThinking
+    if (typeof src.thoughtScope === 'string' && src.thoughtScope.trim()) return true
+  }
+  return false
 }
 
 /**
@@ -1524,11 +1767,13 @@ function validatePersonaScope(cfg, name) {
       // 挂载点没写分支 = 全分支
       if (m.branch && m.branch !== branch) return false
       const cap = m.cap || info.cap || ''
-      return cap === '' || cap.includes('w')
+      // 落点由服务端补时间桶（put/record），所以查 x 而不是 w：
+      // w 是「调用方自己指名路径」的 write，两者不是一种权限。
+      return cap === '' || cap.includes('x')
     })
   }
 
-  for (const key of ['recordScope', 'thoughtScope', 'factScope']) {
+  for (const key of ['recordScope', 'factScope']) {
     const scope = p[key]
     if (!scope) continue
     if (!canWrite(scope)) {
@@ -1856,6 +2101,30 @@ async function term(cfg, cmd, timeoutMs = 5000, vars = {}, args = []) {
 }
 
 /** 写一条记忆。使用 put，正文通过 vars 安全传递。 */
+// termCaller 把 term(cfg, cmd, timeout, vars) 适配成
+// callTerm(cmd, vars, timeout)——插件内部的两种调用方式共用一个签名。
+//
+// 一轮一次写是多次 put，每一片都要拿到自己的返回值
+// （落盘地址），所以不能像 putRecord 那样只返回一个字符串。
+// atOfEntry 取一条会话条目的发生时刻。
+//
+// 重放时必须用它，不能用 now()：一次断网后的重放会把
+// 整段历史记忆全部标成重放那一天，而时间是这个库唯一的
+// 排序维度（日期/槽/轮次 id 全从它来）。
+//
+// 条目没带时间时退回 now()：宁可一条时间偏差，
+// 也不能因为缺一个字段就丢一轮记忆。
+function atOfEntry(entries, i) {
+  const e = entries && entries[i]
+  const raw = e && (e.timestamp || e.time || e.at || e.message?.timestamp)
+  const d = raw ? new Date(raw) : null
+  return d && !Number.isNaN(d.getTime()) ? d : new Date()
+}
+
+function termCaller(cfg) {
+  return (cmd, vars, timeoutMs) => term(cfg, cmd, timeoutMs || 8000, vars)
+}
+
 async function putRecord(cfg, text, session, target) {
   const body = String(text || '').trim()
   if (!body) return ''
@@ -1867,11 +2136,11 @@ async function putRecord(cfg, text, session, target) {
   // 结果是目录里多出一层 "@<uuid>"，且面板上无法按会话分组。
   // 用数组 join 拼，从形状上杜绝这类漏空格。
   // 语法是 termcp 原生的：正文只能是一个变量引用，绝不能拼进 cmd。
-  // 会话走 --session flag（位置形式的 @<id> 是她上一版的自造语法，
-  // 与 termcp 的 payload 规则冲突：位置参数和引用不能挤在同一个 span）。
+  //
+  // 会话 id 不再进服务端：服务端不认「会话」这个概念，落点由 role 的
+  // --land（或这里给的 target）决定。session 参数留着只为调用方签名稳定。
   const parts = ['put']
   if (target) parts.push(`${target}/`)
-  if (session) parts.push('--session', session)
   parts.push('$TEXT')
 
   return term(cfg, parts.join(' '), 8000, { TEXT: body })
@@ -2098,7 +2367,7 @@ async function hydrateRecall(cfg, rendered, budget = 2000) {
 // 为什么不自带一份：切片边界和 frontmatter 一旦两边写法不同，历史数据
 // 与新对话就变成两个语料库——同一个 recall 里它们的 docLen、字段、
 // 甚至能否被 parseSliceMeta 识别都会不一致。一条规则只应存在一处。
-import { chunkThinking, renderThought } from './bin/layer-import-lib.js'
+import { chunkThinking, putRound } from './bin/layer-import-lib.js'
 import { WakePolicy, makeSessionTag, normPath, parseFrame, parseEntry, renderPending, renderWakePrompt, uriToAddr } from './bin/wake.js'
 
 export default function zeroMemcp(pi) {
@@ -2161,6 +2430,25 @@ export default function zeroMemcp(pi) {
   /** 当前会话是否接入了记忆库。load 后为 true，unload 后为 false，默认跟随全局 cfg.enabled。 */
   const isSessionEnabled = (cfg) => {
     return sessionEnabled !== null ? Boolean(sessionEnabled) : Boolean(cfg?.enabled)
+  }
+
+  /** 把 mem 工具拉进 / 摘出激活集。
+   *
+   *  为什么需要运行时开关：工具注册发生在扩展加载那一刻，那时还不知道这条
+   *  会话接不接入（sessionEnabled 要等 session_start 从会话设置里恢复）。
+   *  注册成激活 → 每个新会话都有一个会推销自己的 mem，模型看到就去调，然后
+   *  被未接入检查拒掉；注册成不激活 → 必须有人在「接入那一刻」把它打开，
+   *  打开的人就是 /mem:load 和 session_start 的恢复逻辑。
+   */
+  function setMemToolActive(on) {
+    try {
+      const cur = pi.getActiveTools?.() || []
+      const has = cur.includes('mem')
+      if (on && !has) pi.setActiveTools?.([...cur, 'mem'])
+      else if (!on && has) pi.setActiveTools?.(cur.filter((t) => t !== 'mem'))
+    } catch {
+      // 工具表操作失败不能连累会话：宿主版本不支持，或扩展已 stale。
+    }
   }
 
   // 压缩保留标记（本地拦截管理，不走服务端）。
@@ -2558,7 +2846,9 @@ export default function zeroMemcp(pi) {
     wakeDbg(`startListen mode=${cfg.wake?.mode} watch=${JSON.stringify(cfg.watch)}`)
     stopListen = null
     if (!cfg.enabled) return
-    const mode = cfg.wake?.mode || 'off'
+    // 默认 notify：watch 写了谁就 watch 谁，不再要求先「打开」。
+    // off 仍然认——那是显式关掉整条订阅（用它换静默）。
+    const mode = cfg.wake?.mode || 'notify'
     if (mode === 'off') return
 
     const uris = String(cfg.watch || '')
@@ -2875,7 +3165,7 @@ export default function zeroMemcp(pi) {
    * session_start 的会话把 `hub.inject` 抢走，于是 QQ 消息落在哪个会话
    * 取决于谁刚重载过。现在改成跟记忆唤醒共用一套归属判断：
    *
-   *   1. 钉住了（/mem:wake here）且那个会话还活着 → 给它
+   *   1. 钉住了（wake-pin.json 里写了 sid）且那个会话还活着 → 给它
    *   2. 没钉 / 钉的那个死了 → 按开得早的赢（elect 的排序）
    *
    * 还有一个口子：持有者会话关掉以后没人会再调这个函数（死会话不跑定时器），
@@ -3376,12 +3666,6 @@ export default function zeroMemcp(pi) {
     } catch { return '' }
   }
 
-  function writePin(sid) {
-    mkdirSync(dirname(PIN_FILE), { recursive: true })
-    if (!sid) { try { unlinkSync(PIN_FILE) } catch {} ; return }
-    writeFileSync(PIN_FILE, JSON.stringify({ sid, setAt: Date.now() }, null, 2))
-  }
-
   function amOwner(now = Date.now()) {
     if (!sessionId) return true
     const r = elect(now)
@@ -3464,100 +3748,6 @@ export default function zeroMemcp(pi) {
         return
       }
       cmdCtx?.ui?.notify?.(n > 0 ? `已同步 ${n} 条问答到 mem` : '已是最新，无新内容需要同步', 'info')
-    },
-  })
-
-  pi.registerCommand('mem:wake', {
-    description: '资源变更唤醒：/mem:wake [off|notify|continue|loop] [global] | reset | 空参看状态',
-    handler: async (args, cmdCtx) => {
-      const cfg = await cfgPromise
-      const raw = String(args || '').trim()
-      const parts = raw ? raw.split(/\s+/) : []
-      const val = s => (s === 'on' ? 'continue' : s)
-
-      if (!sessionId) sessionId = deriveSessionId(cmdCtx, skip)
-
-      // 钉住谁来回：配了就以配置为准，重启也还在。
-      if (['here', 'me'].includes(parts[0])) {
-        writePin(sessionId)
-        const short = String(sessionId).slice(0, 8)
-        cmdCtx?.ui?.notify?.('回复归属已钉在本会话（' + short + '），重启后仍然是它。\n解除：/mem:wake auto', 'info')
-        return
-      }
-      if (parts[0] === 'auto') {
-        writePin('')
-        cmdCtx?.ui?.notify?.('已解除钉住，按打开顺序选举（先打开的赢）', 'info')
-        return
-      }
-
-      // 空参：报状态
-      if (!parts.length) {
-        const st = wakePolicy.status()
-        const pin = readPin()
-        const watchList = String(cfg.watch || '').split(',').map(x => x.trim()).filter(Boolean)
-        const lines = [
-          `模式: ${st.mode}`,
-          `冷却: ${Math.round(st.cooldownMs / 1000)}s`,
-          `熔断: ${st.maxChain > 0 ? `${st.chain}/${st.maxChain} 次` : '不限'}`,
-          `待提示: ${st.pending} 条`,
-          `观测树: ${watchList.length ? watchList.join(', ') : '（watch 为空，不会收到事件）'}`,
-          `回复归属: ${pin ? '钉住 ' + pin.slice(0, 8) : '按打开顺序选举，当前 ' + String(elect().winner || '—').slice(0, 8)}`,
-          `本会话: ${String(sessionId || '—').slice(0, 8)}`,
-          '',
-          '模式说明:',
-          '  off       不订阅，不唤醒',
-          '  notify    只累积提示，下一轮对话时注入（零额外 token）',
-          '  continue  空闲时唤醒一轮，忽略自己写的',
-          '  loop      允许自激（自己写的也唤醒），必须配 maxChain',
-          '',
-          '用法: /mem:wake notify | /mem:wake loop global | /mem:wake reset',
-          '      /mem:wake here（钉住本会话） | /mem:wake auto（解除钉住）',
-        ]
-        if (!watchList.length && st.mode !== 'off') {
-          lines.push('', '⚠ watch 为空：当前配置收不到任何事件，请先设置 watch')
-        }
-        cmdCtx?.ui?.notify?.(lines.join('\n'), 'info')
-        return
-      }
-
-      if (parts[0] === 'reset') {
-        wakePolicy.reset()
-        cmdCtx?.ui?.notify?.('已复位唤醒熔断计数', 'info')
-        return
-      }
-
-      const mode = val(parts[0])
-      if (!['off', 'notify', 'continue', 'loop'].includes(mode)) {
-        cmdCtx?.ui?.notify?.(`未知模式 "${parts[0]}"，支持 off / notify / continue / loop`, 'warning')
-        return
-      }
-      const isGlobal = parts.includes('global')
-
-      if (isGlobal) {
-        try {
-          await saveGlobalConfig({ wake: { ...(cfg.wake || {}), mode } })
-          cfg.wake = { ...(cfg.wake || {}), mode }
-        } catch (err) {
-          cmdCtx?.ui?.notify?.(String(err), 'error')
-          return
-        }
-        wakePolicy.configure({ mode })
-        startListen(cfg)
-        cmdCtx?.ui?.notify?.(`全局唤醒模式已改为: ${mode}`, 'info')
-        return
-      }
-
-      wakePolicy.configure({ mode })
-      startListen(cfg)
-      if (mode === 'loop') {
-        cmdCtx?.ui?.notify?.(
-          'loop 模式已开启：自己写的记忆也会唤醒自己。\n' +
-            `熔断: ${wakePolicy.maxChain > 0 ? wakePolicy.maxChain + ' 次' : '当前不限（建议在 config 里设 maxChain）'}`,
-          'warning',
-        )
-      } else {
-        cmdCtx?.ui?.notify?.(`本会话唤醒模式已改为: ${mode}`, 'info')
-      }
     },
   })
 
@@ -3654,6 +3844,7 @@ export default function zeroMemcp(pi) {
       }
       activeIdentityName = name
       sessionEnabled = true
+      setMemToolActive(true)
       if (!sessionId) sessionId = deriveSessionId(cmdCtx, skip)
       if (sessionId) await saveSessionSetting(sessionId, { enabled: true, identityName: name })
       // 换了凭证就是换了一个世界：关注标记挂在凭证身份上，换票后重登。
@@ -3673,6 +3864,7 @@ export default function zeroMemcp(pi) {
       // 置空而不是回落到 null：null 表示「跟随全局 identityName」，
       // unload 之后若又回落成全局身份，卸下就成了空话。
       activeIdentityName = ''
+      setMemToolActive(false)
       if (!sessionId) sessionId = deriveSessionId(cmdCtx, skip)
       if (sessionId) await saveSessionSetting(sessionId, { enabled: false, identityName: '' })
       cmdCtx?.ui?.notify?.(
@@ -3694,12 +3886,18 @@ export default function zeroMemcp(pi) {
   // 插件的职责是「在合适的时机加上下文和写入」，不是替服务端实现记忆。
   pi.registerTool({
     name: "mem",
-    // ── 为什么显式声明这两个字段 ──────────────────────────────
+    // ── 为什么 defaultActive 是 false ──────────────────────────
     //
-    // defaultActive（ToolDefinition 官方字段）：注册即激活。引擎的
-    //   _isActivatedOnRegistration = _isDeclarable(name) && defaultActive !== false
-    // 不显式写 true 也默认激活，但写出来是为了让「记忆必须常驻」这件事
-    // 在代码里可读——而不是靠一个默认值碰运气。
+    // 工具可见性必须跟着「这条会话接不接入」走，而不是「扩展有没有加载」。
+    //
+    // 曾经的写法是 true（注册即激活）：于是随手开一个 pi，工具表里就有 mem，
+    // system prompt 里还写着「你有跨会话长期上下文」——模型立刻去调，撞上
+    // isSessionEnabled=false 被拒，白跑一次没用的往返。这不是在保护记忆，
+    // 是在拿一句承诺逗它。用户的原话：「没挂身份，新开一个 pi 怎么还去查 mem？」
+    //
+    // 现在：注册成不激活 → 未接入的会话里它**不存在**（getAllTools 里的
+    // active:false，模型既看不到声明也看不到 promptSnippet）。/mem:load 成功
+    // 后由 setMemToolActive(true) 拉进激活集，/mem:unload 再摘掉。
     //
     // exposure: "direct"：模型直接可见可调，不经 codemode / tool_search 转手。
     //   非 direct 的暴露方式永远不会在注册时激活。
@@ -3712,8 +3910,12 @@ export default function zeroMemcp(pi) {
     // 曾经的兜底 pinMemActive 挂在 turn_start 上、拿 ctx.getAllTools() 取工具表，
     // 但 ExtensionContext 根本没有这个方法（它在 ExtensionAPI / AgentSession 上），
     // 于是取到空数组、每轮只刷一条 tool_not_registered 假日志。已删除。
-    // 真正的修法：关掉懒加载（settings.json 与 stateStore 两处 toolLazyLoading=false）。
-    defaultActive: true,
+    //
+    // 与懒加载的关系：pi-web-ui 的 applyAgentToolsGating 会保留「初始 active 里
+    // 有」的扩展工具，defaultActive:false 的工具可能被 lazyLoadingDisabledTools
+    // 一直按在 disabled 里，setActiveTools 也捞不出来。所以这条路径要求
+    // toolLazyLoading=false（settings.json 与 stateStore 两处）。
+    defaultActive: false,
     exposure: "direct",
     promptSnippet: "跨会话长期上下文：recall / read / grep / put 等",
     label: "Context",
@@ -4163,6 +4365,9 @@ export default function zeroMemcp(pi) {
         // identityName 同理：'' 表示明确卸下，不能回落成全局身份。
         activeIdentityName = typeof ss.identityName === 'string' ? ss.identityName : null
 
+        // 工具可见性跟上会话级决定：上一轮可能 load 过（true）或 unload 过（false）。
+        setMemToolActive(isSessionEnabled(cfgNow))
+
         // 身份确定后把 watch 声明的树登记到服务端（供 status 用）
         anchorWatchedTrees(cfgNow).catch(() => {})
 
@@ -4173,7 +4378,7 @@ export default function zeroMemcp(pi) {
           setTermSession(sessionTag)
         }
         wakePolicy.configure({
-          mode: cfgNow.wake?.mode || 'off',
+          mode: cfgNow.wake?.mode || 'notify',
           cooldownMs: cfgNow.wake?.cooldownMs,
           maxChain: cfgNow.wake?.maxChain,
           session: sessionTag,
@@ -4472,7 +4677,13 @@ export default function zeroMemcp(pi) {
     // 非交互模式（pi -p）不发 session_start，sessionId 还是空串。
     if (!sessionId) sessionId = 'oneshot'
 
-    const text = t.q ? `**问**：${t.q}\n\n**答**：${t.a}` : t.a
+    // 正文就是原文，一个字节的包装都不加。
+    //
+    // 早先这里把问答拼成一篇。那层包装让
+    // 「同一段内容」在不同上下文里变成不同 blob，内容寻址当场失效；
+    // 而且问答要拆开检索时只能靠解析 markdown，解析一错就丢。
+    // 现在 q 和 a 是两个文件（q.md / a.md），谁都不用解析谁。
+    const text = String(t.a)
     // 去重键必须是全文哈希，不能用前缀。
     //
     // 早先用 text.slice(0, 160)：同一个问句配不同的答（追问、补充说明，
@@ -4506,35 +4717,27 @@ export default function zeroMemcp(pi) {
     const sc = scopesFor(cfg)
 
     try {
-      // 1) 问答对写进记录层（按当前分身的人格落点）
+      // 1) 一轮一次写：q.md / a.md / t/000.md 共用同一个 --at。
+      //
+      // 为什么不分别 put：每次 put 各自取 time.Now()，
+      // 微秒、序号、甚至槽目录都不同——一轮被拆成几轮，
+      // 召回命中一片思维链时就找不到它的问答了。
+      //
+      // 思维链也不再拆成独立几轮：它们是同一轮的 t/000…N。
       const whereRecord = sc.recordScope || ''
       dbg('flush_write', { persona: sc.persona, where: whereRecord, len: text.length })
-      await putRecord(cfg, text, sessionId, whereRecord)
+      const pieces = await putRound(termCaller(cfg), {
+        target: whereRecord,
+        session: sessionId,
+        at: now,
+        turn: { q: t.q, a: t.a, thought: sc.recordThinking ? thinkingText : '' },
+      })
+      dbg('flush_pieces', { n: pieces.length })
 
       // 2) 对方那个人：私聊/群聊/贴吧/B站，账号对得上人档就双写一份到
       //    people/<slug>/<平台>-<账号id>。失败不阻断主记录——主记录已经落盘，
       //    这条路只是「顺手让那个人也有自己的一份」。
       await dualWritePersonTopic(cfg, text)
-
-      // 2) 推理链写进想法层（配置了 thoughtScope 且当前轮有 thinking）
-      if (sc.thoughtScope && thinkingText && thinkingText.trim()) {
-        const chunks = chunkThinking(thinkingText)
-        const whereThought = sc.thoughtScope
-        for (let i = 0; i < chunks.length; i++) {
-          const body = renderThought(
-            { ask: t.q, thinking: chunks[i], at: now },
-            sessionId,
-            i + 1,
-            chunks.length,
-          )
-          try {
-            await putRecord(cfg, body, sessionId, whereThought)
-          } catch (terr) {
-            // thought 写入失败不阻断 record：记录比想法优先
-            safeEmit('zero-memcp:thought-write-error', { error: String(terr), session: sessionId })
-          }
-        }
-      }
 
       // 只有写成功才认为这一轮结束了。写失败时留着，下一轮再试。
       seenMemories.add(key)
@@ -4639,12 +4842,20 @@ export default function zeroMemcp(pi) {
         continue
       }
 
-      const text = q ? `**问**：${q}\n\n**答**：${a}` : a
+      // 一轮一次写：重放也必须产生与当初相同的形状。
+      // 时间用这一轮本来发生的时刻，不是重放的现在。
+      // 否则一次断网后的重放会把历史记忆全部标成今天。
+      const text = String(a)
       const h8 = checksumOf(text)
 
       try {
         const where = sc.recordScope
-        await putRecord(cfg, text, sessionId, where)
+        await putRound(termCaller(cfg), {
+          target: where,
+          session: sessionId,
+          at: atOfEntry(entries, i),
+          turn: { q, a },
+        })
         // 只有写成功才推进水位
         await saveWatermark(sessionId, { idx: turnIdx, hash: h8 })
         recordedIdx = turnIdx
@@ -4667,7 +4878,7 @@ export default function zeroMemcp(pi) {
     // 为什么要独立：record 的水位早就到顶了（历史会话都同步过），
     // 复用同一个游标意味着 thinking 永远补不回来——「已是最新」会
     // 把它挡在门外。两个游标各管一层，互不牵连。
-    if (sc.thoughtScope) {
+    if (sc.recordThinking) {
       const thinkTurns = []
       let ti = 0
       for (let i = 0; i < msgs.length; i++) {
@@ -4688,26 +4899,25 @@ export default function zeroMemcp(pi) {
         }
         const think = parts.join('\n\n').trim()
         ti++
-        if (think) thinkTurns.push({ idx: ti, q: stripMem(textOf(msgs[i])), think })
+        if (think) thinkTurns.push({ idx: ti, q: stripMem(textOf(msgs[i])), think, at: atOfEntry(entries, i) })
         i = j - 1
       }
 
       for (const t of thinkTurns) {
         if (t.idx <= wm.thinkIdx) continue
-        const now = new Date()
-        const chunks = chunkThinking(t.think)
-        const whereThought = sc.thoughtScope
-        let ok = true
-        for (let k = 0; k < chunks.length; k++) {
-          const body = renderThought({ ask: t.q, thinking: chunks[k], at: now }, sessionId, k + 1, chunks.length)
-          try {
-            await putRecord(cfg, body, sessionId, whereThought)
-          } catch {
-            ok = false
-            break
-          }
+        // 思维链不再单独写成几轮：它们是同一轮的 t/000…N。
+        // 早先每片一次 put，每次各自取 now()，
+        // 于是一轮的思维链被撞成几个不同目录，还都与问答无关。
+        try {
+          await putRound(termCaller(cfg), {
+            target: sc.recordScope,
+            session: sessionId,
+            at: t.at || new Date(),
+            turn: { thought: t.think },
+          })
+        } catch {
+          break
         }
-        if (!ok) break
         await saveWatermark(sessionId, { thinkIdx: t.idx })
         written++
       }

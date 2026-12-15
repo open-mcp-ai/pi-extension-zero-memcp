@@ -128,7 +128,7 @@ export function parseScope(scope) {
  * 这是把「写入静默失败」提前变成一句人话的地方：服务端对越权写入会拒绝，
  * 而插件的写入路径是后台的，用户只看得到「好像没记下来」。
  */
-export function scopeCovered(mounts, scope, need = 'w') {
+export function scopeCovered(mounts, scope, need = 'r') {
   const sc = parseScope(scope)
   if (!sc) return { ok: false, reason: '空的 scope' }
   if (!sc.project) return { ok: false, reason: `无法解析 scope: ${sc.raw}` }

@@ -251,49 +251,31 @@ function chunkThinking(text) {
   return out
 }
 
-// ── 渲染成 markdown ────────────────────────────────────────────
+// ── 交给记忆体的正文 ──────────────────────────────────────────
+//
+// 这里**不加任何包装**，正文就是原文。轮次目录和部件名由落点决定，
+// 出处由服务端的 .meta 侧挂承担。
+//
+// 为什么必须裸存（2026-12-06 实测）：元数据一旦写进正文，内容寻址就废了。
+// 同一段思维链在不同会话里重放，只要 frontmatter 里的 session/at 不同，
+// 就是两个不同的 blob——去重从「同内容同 blob」退化成「同内容也要各存一份」。
+// 实测只剥掉信封就能省 66.6 MB（weft 61.5→17.6、zero 108.5→85.8）。
+//
+// 另一层：包装会造出**假的唯一性**。`_part 3 of 7` 让同一片思维链
+// 在不同分片数下变成不同内容，而它本来就是同一段文字。
 
-const frontMatter = (kv) => {
-  const lines = ['---']
-  for (const [k, v] of Object.entries(kv)) {
-    if (v === undefined || v === null || v === '') continue
-    lines.push(`${k}: ${v}`)
-  }
-  lines.push('---', '')
-  return lines.join('\n')
+const renderFact = (f) => String(f.summary || '').trim()
+
+const renderRecord = (t) => {
+  // 问与答现在是**两个文件**（q.md / a.md），不再是拼在一篇里的
+  // `## User / ## Assistant`。留这个函数是为了给一次只拿得到一问一答、
+  // 拿不到完整轮次的调用方一个成对渲染的出口。
+  const q = String(t.ask || '').trim()
+  const a = String(t.answer || '').trim()
+  return [q, a]
 }
 
-const renderFact = (f, sessionId) => {
-  const head = frontMatter({
-    layer: 'fact',
-    session: sessionId,
-    at: f.at ? f.at.toISOString() : '',
-    tokens_before: f.tokensBefore || '',
-  })
-  return `${head}# Compaction summary\n\n${f.summary}\n`
-}
-
-const renderRecord = (t, sessionId) => {
-  const head = frontMatter({
-    layer: 'record',
-    session: sessionId,
-    at: t.at ? t.at.toISOString() : '',
-  })
-  const q = t.ask ? `## User\n\n${t.ask}\n\n` : ''
-  return `${head}${q}## Assistant\n\n${t.answer}\n`
-}
-
-const renderThought = (t, sessionId, chunk, total) => {
-  const head = frontMatter({
-    layer: 'thought',
-    session: sessionId,
-    at: t.at ? t.at.toISOString() : '',
-    part: total > 1 ? `${chunk}/${total}` : '',
-  })
-  const q = t.ask ? `> Asked: ${t.ask.replace(/\n+/g, ' ').slice(0, 300)}\n\n` : ''
-  const cont = total > 1 ? `_part ${chunk} of ${total}_\n\n` : ''
-  return `${head}# Reasoning\n\n${cont}${q}${t.thinking}\n`
-}
+const renderThought = (t) => String(t.thinking || '').trim()
 
 // ── 会话归并 ──────────────────────────────────────────────────
 
@@ -396,7 +378,52 @@ function makeClient(endpoint, token) {
   }
 }
 
+// ── 一轮一次写入 ──────────────────────────────────────────────
+//
+// 一轮 = 1 问 + 1 答 + N 片思维链。它们是**分开的几次 put**，
+// 但必须落进同一个轮次目录，否则召回命中一片思维链时找不到它的问答。
+//
+// 服务端为此提供两个开关（见 internal/server/put_verb.go）：
+//   --at <RFC3339>  这一轮发生在什么时候（也决定轮次 id）
+//   --as <相对名>    这一片在轮次目录里的名字（q.md / a.md / t/000.md）
+//
+// 为什么不由插件拼完整路径：日期、槽、轮次 id 是服务端的职责，
+// 插件拼就得跟服务端的时区、槽宽、序号规则保持同步——那是迟早会漂的复制品。
+const roundPieces = (turn) => {
+  const out = []
+  const q = String(turn.q || '').trim()
+  const a = String(turn.a || '').trim()
+  if (q) out.push({ as: 'q.md', text: q })
+  if (a) out.push({ as: 'a.md', text: a })
+  const chunks = chunkThinking(turn.thought || '')
+  // 从 t/001.md 起，与存量数据和服务端 round 动词同一个编号起点。
+  // 早先从 0 起，于是同一轮在插件里叫 t/000.md、在服务端叫 t/001.md，
+  // 而存量轮次全是 t/001 —— 差一个文件名，读侧就得认两种。
+  chunks.forEach((c, i) => out.push({ as: `t/${String(i + 1).padStart(3, '0')}.md`, text: c }))
+  return out
+}
+
+// putRound 把一轮的各个部件写进同一个轮次目录。
+//
+// 任何一片失败都抛出——调用方必须知道这一轮不完整：
+// 「写了 3 片中的 2 片」比「什么都没写」更危险，因为看起来是成功的。
+async function putRound(callTerm, { target, session, at, turn }) {
+  const pieces = roundPieces(turn)
+  if (!pieces.length) return []
+  const stamp = (at instanceof Date ? at : new Date(at || Date.now())).toISOString()
+  const written = []
+  for (const p of pieces) {
+    const parts = ['put']
+    if (target) parts.push(`${target}/`)
+    parts.push('--at', stamp, '--as', p.as, '$TEXT')
+    written.push(await callTerm(parts.join(' '), { TEXT: p.text }, 120000))
+  }
+  return written
+}
+
 export {
+  roundPieces,
+  putRound,
   extractLayers,
   collectSessions,
   fingerprint,

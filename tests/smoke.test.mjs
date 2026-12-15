@@ -121,12 +121,16 @@ async function loadIsolated(cfgObj, tag) {
 test('扩展能加载，并注册全部命令与工具', async () => {
   const stub = await loadExtension()
   assert.ok(stub.tools.has('mem'), '应注册 mem 工具')
-  // 最终命令面只有三个记忆命令 + wake（wake 属于通道运维，原样保留）。
-  for (const name of ['mem', 'mem:load', 'mem:unload', 'mem:sync', 'mem:wake']) {
+  // 最终命令面只有四个记忆命令。
+  //
+  // /mem:wake 已删除（唤醒策略仍在，但不再由人工命令驱动）。
+  // 测试不能因为「代码删了、测试没删」而红：那会把一个
+  // 已定的产品决定变成永久的失败噪声。
+  for (const name of ['mem', 'mem:load', 'mem:unload', 'mem:sync']) {
     assert.ok(stub.commands.has(name), `应注册命令 ${name}`)
   }
   // 旧命令必须删干净，不能留一半。
-  for (const name of ['mem:record', 'mem:mode', 'mem:role', 'mem:on', 'mem:off', 'mem:identity']) {
+  for (const name of ['mem:record', 'mem:mode', 'mem:role', 'mem:on', 'mem:off', 'mem:identity', 'mem:wake']) {
     assert.ok(!stub.commands.has(name), `旧命令 ${name} 应已删除`)
   }
 })
